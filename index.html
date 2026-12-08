@@ -162,6 +162,8 @@ function mix(a, b, t) {
 function worldIdx(m) { let i = 0; while (i + 1 < WORLDS.length && m >= WORLDS[i + 1].from) i++; return i; }
 
 // ---- State ----
+// FOOT = distance from the blob's centre to the bottom of its drawn feet (collision uses the same value)
+const FOOT = 24, FEETW = 12, SPRING_TOP = 17;
 const GRAV = 0.34, JUMP = -11.4, SPRING = -19.4, MAXX = 6.2;
 let startY, player, plats, enemies, parts, camY, score, best, state, maxH, shake, deathWhy, deadT, wi, worldT;
 let input = {l: false, r: false}, tiltX = 0, touchDir = 0, time = 0;
@@ -291,8 +293,8 @@ function update() {
   if (state === 'menu') {            // the blob bounces happily behind the title
     const p0 = plats[0];
     player.vy += GRAV; player.y += player.vy;
-    if (player.vy > 0 && player.y + player.h / 2 >= p0.y) {
-      player.y = p0.y - player.h / 2; player.vy = JUMP * 1.05; player.squash = 8; p0.hit = 1;
+    if (player.vy > 0 && player.y + FOOT >= p0.y) {
+      player.y = p0.y - FOOT; player.vy = JUMP * 1.05; player.squash = 8; p0.hit = 1;
     }
     return;
   }
@@ -315,7 +317,7 @@ function update() {
   if (player.x < -player.w / 2) player.x = W + player.w / 2;
   if (player.x > W + player.w / 2) player.x = -player.w / 2;
 
-  const prevBottom = player.y + player.h / 2;
+  const prevBottom = player.y + FOOT;
   player.vy += GRAV;
   player.y += player.vy;
 
@@ -323,18 +325,26 @@ function update() {
     if (p.type === 'moving') { p.x += p.dx; if (p.x < 0 || p.x + p.w > W) p.dx *= -1; }
     if (p.broken) { p.fall = (p.fall || 0) + 5; continue; }
     if (player.vy > 0) {
-      const bottom = player.y + player.h / 2;
-      const px = player.x;
-      if (prevBottom <= p.y + 4 && bottom >= p.y &&
-          px + player.w * 0.35 > p.x && px - player.w * 0.35 < p.x + p.w) {
+      const bottom = player.y + FOOT;
+      // feet must overlap the platform horizontally (also across the screen wrap)
+      let top = null;
+      for (const off of [0, -W, W]) {
+        const fl = player.x + off - FEETW, fr = player.x + off + FEETW;
+        if (fr <= p.x || fl >= p.x + p.w) continue;
+        // a spring sticks out above the platform, so only its own width is higher
+        const t = (p.spring && fr > p.x + p.w / 2 - 12 && fl < p.x + p.w / 2 + 10) ? p.y - SPRING_TOP : p.y;
+        if (top === null || t < top) top = t;
+      }
+      if (top !== null && prevBottom <= top + 1 && bottom >= top) {
+        player.y = top - FOOT;   // sit exactly on the surface
         if (p.type === 'breaking') {
           p.broken = true; beep(120, .25, 'sawtooth', .06, -80);
           burst(p.x + p.w / 2, p.y, 8, ['#e9b27a', '#c4783a', '#8a4a1c'], 2.5, 0);
           continue;
         }
         p.hit = 1;
-        if (p.spring) { player.vy = SPRING; p.sp = 1; beep(400, .3, 'triangle', .08, 700); burst(player.x, bottom, 10, ['#ffc531', '#fffaf0', '#ff4d6d'], 3); }
-        else { player.vy = JUMP; beep(300, .12, 'square', .04, 200); burst(player.x, bottom, 4, ['#fffaf0', '#ffffffaa'], 1.6, -.2); }
+        if (p.spring && top < p.y) { player.vy = SPRING; p.sp = 1; beep(400, .3, 'triangle', .08, 700); burst(player.x, top, 10, ['#ffc531', '#fffaf0', '#ff4d6d'], 3); }
+        else { player.vy = JUMP; beep(300, .12, 'square', .04, 200); burst(player.x, top, 4, ['#fffaf0', '#ffffffaa'], 1.6, -.2); }
         player.squash = 8;
       }
     }
@@ -498,12 +508,12 @@ function drawPlayer(x, y) {
   const r = 18;
   const sq = player.squash > 0 ? player.squash / 8 : 0;
   const st = player.vy < -9 ? .1 : 0;
-  ctx.save(); ctx.translate(x, y);
-  ctx.scale(1 + sq * .18 - st, 1 - sq * .18 + st); ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+  ctx.save(); ctx.translate(x, y + FOOT);   // squash/stretch pivots on the feet so they never lift off the platform
+  ctx.scale(1 + sq * .18 - st, 1 - sq * .18 + st); ctx.translate(0, -FOOT); ctx.lineJoin = 'round'; ctx.lineCap = 'round';
   const look = player.face, ex = look * 3;
   // feet
   ctx.fillStyle = '#fffaf0'; ctx.strokeStyle = OUT; ctx.lineWidth = 2.5;
-  const k = player.vy < 0 ? 0 : 2;
+  const k = 0;
   for (const s of [-1, 1]) { ctx.beginPath(); ctx.ellipse(s * 8, r + 1 + k, 8, 5, 0, 0, 7); ctx.fill(); ctx.stroke(); }
   // body
   const g = ctx.createRadialGradient(-6, -8, 3, 0, 0, r + 4);
