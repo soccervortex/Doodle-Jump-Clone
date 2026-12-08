@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
 <meta name="theme-color" content="#1b1340">
+<link rel="icon" href="data:,">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -17,8 +18,8 @@
 html,body{height:100%;overscroll-behavior:none}
 body{background:#0c0a24;font:16px/1.4 var(--body);color:var(--cream);overflow:hidden;touch-action:none;
   user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent}
-.app{position:relative;width:min(100vw,480px);height:100dvh;margin:0 auto;overflow:hidden;background:#7fd0ff}
-@media(min-width:520px){.app{height:min(calc(100dvh - 32px),900px);margin:16px auto;border-radius:32px;
+.app{position:relative;width:min(100vw,480px);height:100vh;height:100dvh;margin:0 auto;overflow:hidden;background:#7fd0ff}
+@media(min-width:520px){.app{height:min(calc(100vh - 32px),900px);height:min(calc(100dvh - 32px),900px);margin:16px auto;border-radius:32px;
   box-shadow:0 30px 60px #1b134055,0 0 0 8px var(--ink)}}
 canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none}
 .ov{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:flex-end;gap:12px;
@@ -110,14 +111,17 @@ function fit() {
   const r = $('app').getBoundingClientRect();
   H = Math.max(560, Math.min(820, Math.round(W * r.height / r.width)));
   const dpr = Math.min(2, window.devicePixelRatio || 1);
-  scale = r.width * dpr / W;
-  cv.width = Math.round(r.width * dpr);
+  const css = Math.min(r.width / W, r.height / H);   // never crop the world (short/landscape screens)
+  scale = css * dpr;
+  cv.width = Math.round(W * scale);
   cv.height = Math.round(H * scale);
-  cv.style.height = (H * scale / dpr) + 'px';
-  cv.style.top = ((r.height - H * scale / dpr) / 2) + 'px';
-  cv.style.bottom = 'auto';
+  cv.style.width = (W * css) + 'px';
+  cv.style.height = (H * css) + 'px';
+  cv.style.left = ((r.width - W * css) / 2) + 'px';
+  cv.style.top = ((r.height - H * css) / 2) + 'px';
+  cv.style.right = cv.style.bottom = 'auto';
 }
-addEventListener('resize', () => { fit(); });
+addEventListener('resize', () => { fit(); if (state === 'menu') reset(); });
 
 // ---- Audio (synthesized, original) ----
 let actx = null;
@@ -159,15 +163,16 @@ function worldIdx(m) { let i = 0; while (i + 1 < WORLDS.length && m >= WORLDS[i 
 
 // ---- State ----
 const GRAV = 0.34, JUMP = -11.4, SPRING = -19.4, MAXX = 6.2;
-let player, plats, enemies, parts, camY, score, best, state, maxH, shake, deathWhy, deadT, wi, worldT;
+let startY, player, plats, enemies, parts, camY, score, best, state, maxH, shake, deathWhy, deadT, wi, worldT;
 let input = {l: false, r: false}, tiltX = 0, touchDir = 0, time = 0;
-try { best = +(localStorage.getItem('blobhop_best') || 0); } catch (e) { best = 0; }
+try { best = Math.max(0, parseInt(localStorage.getItem('blobhop_best'), 10) || 0); } catch (e) { best = 0; }
 
 function rand(a, b) { return a + Math.random() * (b - a); }
 function difficulty() { return Math.min(1, maxH / 12000); }
 
 function reset() {
-  player = {x: W / 2, y: H - 100, vx: 0, vy: JUMP, w: 34, h: 38, face: 1, squash: 0, blink: 0};
+  startY = H - 100;
+  player = {x: W / 2, y: startY, vx: 0, vy: JUMP, w: 34, h: 38, face: 1, squash: 0, blink: 0};
   plats = []; enemies = []; parts = []; camY = 0; score = 0; maxH = 0; shake = 0; wi = 0; worldT = 0; deadT = 0;
   let y = H - 40;
   plats.push({x: W / 2 - 40, y, w: 80, h: 12, type: 'normal', hit: 0});
@@ -179,8 +184,9 @@ function addPlat(y) {
   const r = Math.random();
   const w = Math.max(54, 80 - d * 18);
   const p = {x: rand(6, W - w - 6), y, w, h: 12, type: 'normal', hit: 0};
+  const prev = plats[plats.length - 1];
   if (r < 0.15 + d * 0.2) { p.type = 'moving'; p.dx = (Math.random() < .5 ? -1 : 1) * rand(1, 2 + d * 1.5); }
-  else if (r < 0.30 + d * 0.3) p.type = 'breaking';
+  else if (r < 0.30 + d * 0.3 && !(prev && prev.type === 'breaking')) p.type = 'breaking';  // never two breakers in a row (could be unwinnable)
   if (p.type === 'normal' && Math.random() < 0.08) { p.spring = true; p.sp = 0; }
   plats.push(p);
   if (p.type === 'normal' && !p.spring && Math.random() < 0.04 + d * 0.05 && maxH > 1500) {
@@ -197,14 +203,17 @@ function burst(x, y, n, cols, spd = 3, up = -1) {
 
 // ---- Input ----
 addEventListener('keydown', e => {
+  if (!e.key) return;
   if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.l = true;
   if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.r = true;
   if ((e.key === 'Enter' || e.key === ' ')) {
-    if (state === 'menu') start(); else if (state === 'over' && !$('over').hidden) start();
+    if (state === 'menu' || (state === 'over' && !$('over').hidden)) { e.preventDefault(); start(); }
   }
   if (e.key.startsWith('Arrow') || e.key === ' ') e.preventDefault();
 });
+addEventListener('blur', () => { input.l = input.r = false; touchDir = 0; });
 addEventListener('keyup', e => {
+  if (!e.key) return;
   if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.l = false;
   if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.r = false;
 });
@@ -212,7 +221,7 @@ addEventListener('deviceorientation', e => {
   if (e.gamma != null) {
     const a = (screen.orientation && screen.orientation.angle) || 0;
     let g = e.gamma;
-    if (a === 90) g = e.beta; else if (a === 270 || a === -90) g = -e.beta;
+    if (a === 180) g = -g; else if (a === 90) g = e.beta; else if (a === 270 || a === -90) g = -e.beta;
     tiltX = Math.max(-1, Math.min(1, g / 20));
   }
 });
@@ -235,8 +244,14 @@ addEventListener('mouseup', () => { touchDir = 0; });
 
 // ---- Screens ----
 function unlock() { try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.state === 'suspended' && actx.resume(); } catch (e) {} }
+let tiltAsked = false;
 function start() {
   unlock();
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();  // avoid Enter/Space also clicking a focused button
+  if (!tiltAsked) {   // iOS only delivers tilt after a permission prompt from a user gesture
+    tiltAsked = true;
+    try { if (window.DeviceOrientationEvent && typeof DeviceOrientationEvent.requestPermission === 'function') DeviceOrientationEvent.requestPermission().catch(() => {}); } catch (e) {}
+  }
   reset();
   state = 'play';
   $('menu').hidden = true; $('over').hidden = true; $('hud').hidden = false;
@@ -341,7 +356,7 @@ function update() {
 
   const lim = H * 0.42;
   if (player.y < lim + camY) camY = player.y - lim;
-  maxH = Math.max(maxH, -camY, H - 100 - player.y);
+  maxH = Math.max(maxH, -camY, startY - player.y);
   score = Math.floor(maxH / 10);
   updateHud();
   const w = worldIdx(score);
@@ -523,7 +538,6 @@ function draw() {
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
   if (shake > 0) ctx.translate((Math.random() - .5) * 12 * shake, (Math.random() - .5) * 12 * shake);
   drawSky();
-  const cy = state === 'menu' ? 0 : camY;
   ctx.save(); ctx.translate(0, -camY);
   for (const p of plats) drawPlat(p);
   for (const e of enemies) drawEnemy(e);
