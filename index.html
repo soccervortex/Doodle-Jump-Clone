@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Blob Hop</title>
+<style>
+  html,body{margin:0;height:100%;background:#1b2a3a;overflow:hidden;touch-action:none;
+    font-family:system-ui,Arial,sans-serif;user-select:none;-webkit-user-select:none}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{background:#dff3e4;max-width:100%;max-height:100%;display:block}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="400" height="640"></canvas></div>
+<script>
+(() => {
+const W = 400, H = 640;
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+
+// Size canvas to fit while keeping aspect ratio
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  cv.style.width = W * s + 'px';
+  cv.style.height = H * s + 'px';
+}
+addEventListener('resize', fit); fit();
+
+// ---- Audio (synthesized, original) ----
+let actx = null;
+function beep(freq, dur, type = 'square', vol = 0.06, slide = 0) {
+  try {
+    actx = actx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = actx.createOscillator(), g = actx.createGain();
+    o.type = type; o.frequency.value = freq;
+    if (slide) o.frequency.linearRampToValueAtTime(freq + slide, actx.currentTime + dur);
+    g.gain.value = vol;
+    g.gain.exponentialRampToValueAtTime(0.0001, actx.currentTime + dur);
+    o.connect(g); g.connect(actx.destination);
+    o.start(); o.stop(actx.currentTime + dur);
+  } catch (e) {}
+}
+
+// ---- State ----
+const GRAV = 0.38, JUMP = -11.2, SPRING = -19, MAXX = 6;
+let player, plats, enemies, camY, score, best, state, maxH, input = {l:false, r:false}, tiltX = 0, touchDir = 0;
+best = +(localStorage.getItem('blobhop_best') || 0);
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+
+function reset() {
+  player = {x: W/2, y: H - 100, vx: 0, vy: JUMP, w: 34, h: 38, face: 1};
+  plats = []; enemies = []; camY = 0; score = 0; maxH = 0;
+  let y = H - 40;
+  plats.push({x: W/2 - 35, y, w: 70, h: 12, type: 'normal'});
+  while (y > -H) { y -= rand(45, 80); addPlat(y); }
+  state = 'play';
+}
+
+function difficulty() { return Math.min(1, maxH / 12000); }
+
+function addPlat(y) {
+  const d = difficulty();
+  const r = Math.random();
+  const p = {x: rand(0, W - 70), y, w: 70, h: 12, type: 'normal'};
+  if (r < 0.15 + d * 0.2) { p.type = 'moving'; p.dx = (Math.random() < .5 ? -1 : 1) * rand(1, 2 + d * 1.5); }
+  else if (r < 0.30 + d * 0.3) p.type = 'breaking';
+  if (p.type === 'normal' && Math.random() < 0.08) p.spring = true;
+  plats.push(p);
+  if (p.type === 'normal' && !p.spring && Math.random() < 0.04 + d * 0.05 && maxH > 1500) {
+    enemies.push({x: rand(20, W - 70), y: y - 50, w: 44, h: 34, dx: rand(.5, 1.5) * (Math.random() < .5 ? -1 : 1), t: 0});
+  }
+}
+
+// ---- Input ----
+addEventListener('keydown', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.l = true;
+  if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.r = true;
+  if ((e.key === 'Enter' || e.key === ' ') && state === 'over') reset();
+  if (e.key.startsWith('Arrow') || e.key === ' ') e.preventDefault();
+});
+addEventListener('keyup', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.l = false;
+  if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.r = false;
+});
+addEventListener('deviceorientation', e => {
+  if (e.gamma != null) {
+    // account for screen rotation
+    const a = (screen.orientation && screen.orientation.angle) || 0;
+    let g = e.gamma;
+    if (a === 90) g = e.beta; else if (a === 270 || a === -90) g = -e.beta;
+    tiltX = Math.max(-1, Math.min(1, g / 20));
+  }
+});
+function canvasPos(t) {
+  const r = cv.getBoundingClientRect();
+  return {x: (t.clientX - r.left) / r.width * W, y: (t.clientY - r.top) / r.height * H};
+}
+function touchUpdate(e) {
+  e.preventDefault();
+  touchDir = 0;
+  for (const t of e.touches) touchDir = canvasPos(t).x < W / 2 ? -1 : 1;
+}
+cv.addEventListener('touchstart', e => {
+  actx && actx.state === 'suspended' && actx.resume();
+  if (state === 'over' && e.touches.length) {
+    const p = canvasPos(e.touches[0]);
+    if (btnHit(p)) { e.preventDefault(); reset(); return; }
+  }
+  touchUpdate(e);
+}, {passive: false});
+cv.addEventListener('touchmove', touchUpdate, {passive: false});
+cv.addEventListener('touchend', touchUpdate, {passive: false});
+cv.addEventListener('touchcancel', touchUpdate, {passive: false});
+cv.addEventListener('mousedown', e => {
+  actx && actx.state === 'suspended' && actx.resume();
+  if (state === 'over' && btnHit(canvasPos(e))) reset();
+});
+
+const btn = {x: W/2 - 80, y: 400, w: 160, h: 50};
+function btnHit(p) { return p.x >= btn.x && p.x <= btn.x + btn.w && p.y >= btn.y && p.y <= btn.y + btn.h; }
+
+// ---- Update ----
+function update() {
+  if (state !== 'play') return;
+  let dir = (input.r ? 1 : 0) - (input.l ? 1 : 0);
+  if (!dir) dir = touchDir;
+  if (!dir && Math.abs(tiltX) > 0.08) dir = tiltX;
+  player.vx += dir * 0.9;
+  player.vx *= 0.85;
+  player.vx = Math.max(-MAXX, Math.min(MAXX, player.vx));
+  if (dir) player.face = dir > 0 ? 1 : -1;
+  player.x += player.vx;
+  if (player.x < -player.w / 2) player.x = W + player.w / 2;     // screen wrap
+  if (player.x > W + player.w / 2) player.x = -player.w / 2;
+
+  const prevBottom = player.y + player.h / 2;
+  player.vy += GRAV;
+  player.y += player.vy;
+
+  // Platforms
+  for (const p of plats) {
+    if (p.type === 'moving') { p.x += p.dx; if (p.x < 0 || p.x + p.w > W) p.dx *= -1; }
+    if (p.broken) { p.fall = (p.fall || 0) + 5; continue; }
+    if (player.vy > 0) {
+      const bottom = player.y + player.h / 2;
+      const px = player.x;
+      if (prevBottom <= p.y + 4 && bottom >= p.y &&
+          px + player.w * 0.35 > p.x && px - player.w * 0.35 < p.x + p.w) {
+        if (p.type === 'breaking') { p.broken = true; beep(120, .25, 'sawtooth', .06, -80); continue; }
+        if (p.spring) { player.vy = SPRING; beep(400, .3, 'triangle', .08, 700); }
+        else { player.vy = JUMP; beep(300, .12, 'square', .04, 200); }
+        player.squash = 8;
+      }
+    }
+  }
+
+  // Enemies
+  for (const e of enemies) {
+    e.x += e.dx; e.t += 0.1;
+    if (e.x < 0 || e.x + e.w > W) e.dx *= -1;
+    const ey = e.y + Math.sin(e.t) * 6;
+    const px = player.x - player.w / 2, py = player.y - player.h / 2;
+    if (px < e.x + e.w - 6 && px + player.w > e.x + 6 && py < ey + e.h - 6 && py + player.h > ey + 6) {
+      if (player.vy > 2 && player.y < ey) { // stomp
+        e.dead = true; player.vy = JUMP * 1.1; beep(500, .15, 'square', .06, 300);
+      } else { die(); }
+    }
+  }
+  enemies = enemies.filter(e => !e.dead);
+
+  // Camera follows upward
+  const lim = H * 0.42;
+  if (player.y < lim + camY) camY = player.y - lim;
+  maxH = Math.max(maxH, -camY + 0, H - 100 - player.y);
+  score = Math.floor(maxH / 10);
+
+  // Generate / cull
+  let top = Math.min(...plats.map(p => p.y));
+  while (top > camY - 100) { top -= rand(45, 70 + difficulty() * 40); addPlat(top); }
+  plats = plats.filter(p => p.y < camY + H + 100 && !(p.broken && p.fall > 800));
+  enemies = enemies.filter(e => e.y < camY + H + 100);
+
+  if (player.y - camY > H + 40) die();
+  if (player.squash > 0) player.squash--;
+}
+
+function die() {
+  if (state !== 'play') return;
+  state = 'over';
+  beep(300, .6, 'sawtooth', .07, -250);
+  if (score > best) { best = score; try { localStorage.setItem('blobhop_best', best); } catch (e) {} }
+}
+
+// ---- Draw ----
+const clouds = Array.from({length: 7}, () => ({x: rand(0, W), y: rand(0, H), s: rand(.6, 1.4)}));
+
+function draw() {
+  // sky
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#bfe8ff'); g.addColorStop(1, '#e9f9e1');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  // parallax clouds
+  ctx.fillStyle = 'rgba(255,255,255,.8)';
+  for (const c of clouds) {
+    const y = ((c.y - camY * 0.2) % (H + 80) + H + 80) % (H + 80) - 40;
+    ctx.beginPath();
+    ctx.arc(c.x, y, 18 * c.s, 0, 7); ctx.arc(c.x + 20 * c.s, y + 4, 14 * c.s, 0, 7);
+    ctx.arc(c.x - 20 * c.s, y + 5, 12 * c.s, 0, 7); ctx.fill();
+  }
+  // subtle grid
+  ctx.strokeStyle = 'rgba(80,140,100,.12)'; ctx.lineWidth = 1;
+  const off = ((-camY) % 32 + 32) % 32;
+  ctx.beginPath();
+  for (let y = off; y < H; y += 32) { ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  for (let x = 0; x < W; x += 32) { ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  ctx.stroke();
+
+  ctx.save(); ctx.translate(0, -camY);
+  for (const p of plats) drawPlat(p);
+  for (const e of enemies) drawEnemy(e);
+  drawPlayer(player.x, player.y);
+  if (player.x < player.w / 2) drawPlayer(player.x + W, player.y);
+  if (player.x > W - player.w / 2) drawPlayer(player.x - W, player.y);
+  ctx.restore();
+
+  // HUD
+  ctx.fillStyle = 'rgba(30,50,70,.85)';
+  ctx.font = 'bold 22px system-ui,Arial'; ctx.textAlign = 'left';
+  ctx.fillText('Score ' + score, 12, 30);
+  ctx.textAlign = 'right'; ctx.font = '16px system-ui,Arial';
+  ctx.fillText('Best ' + Math.max(best, score), W - 12, 30);
+
+  if (state === 'over') {
+    ctx.fillStyle = 'rgba(15,25,40,.72)'; ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#fff';
+    ctx.font = 'bold 42px system-ui,Arial'; ctx.fillText('Game Over', W/2, 250);
+    ctx.font = '24px system-ui,Arial'; ctx.fillText('Score: ' + score, W/2, 300);
+    ctx.fillStyle = score >= best && score > 0 ? '#ffd54a' : '#cfd8e3';
+    ctx.fillText((score >= best && score > 0 ? 'New best: ' : 'Best: ') + best, W/2, 340);
+    ctx.fillStyle = '#3ecf8e'; roundRect(btn.x, btn.y, btn.w, btn.h, 12); ctx.fill();
+    ctx.fillStyle = '#0b2a1c'; ctx.font = 'bold 22px system-ui,Arial';
+    ctx.fillText('Restart', W/2, btn.y + 33);
+    ctx.fillStyle = '#9fb0c3'; ctx.font = '13px system-ui,Arial';
+    ctx.fillText('Enter / Space / tap button', W/2, btn.y + 76);
+  }
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+}
+
+function drawPlat(p) {
+  ctx.save();
+  let y = p.y + (p.fall || 0);
+  if (p.broken) { ctx.globalAlpha = Math.max(0, 1 - p.fall / 300); }
+  if (p.type === 'normal') ctx.fillStyle = '#4caf50';
+  else if (p.type === 'moving') ctx.fillStyle = '#4a90d9';
+  else ctx.fillStyle = '#b5703a';
+  if (p.type === 'breaking' && p.broken) {
+    // two halves tumbling
+    ctx.fillStyle = '#b5703a';
+    roundRect(p.x - p.fall * .1, y, p.w / 2 - 2, p.h, 5); ctx.fill();
+    roundRect(p.x + p.w / 2 + p.fall * .1, y + 4, p.w / 2 - 2, p.h, 5); ctx.fill();
+    ctx.restore(); return;
+  }
+  roundRect(p.x, y, p.w, p.h, 6); ctx.fill();
+  ctx.fillStyle = 'rgba(255,255,255,.3)'; roundRect(p.x + 3, y + 2, p.w - 6, 3, 2); ctx.fill();
+  if (p.type === 'breaking') {
+    ctx.strokeStyle = '#6b3d1a'; ctx.lineWidth = 2; ctx.beginPath();
+    ctx.moveTo(p.x + 30, y); ctx.lineTo(p.x + 36, y + 6); ctx.lineTo(p.x + 32, y + p.h); ctx.stroke();
+  }
+  if (p.spring) {
+    ctx.strokeStyle = '#555'; ctx.lineWidth = 3; ctx.beginPath();
+    const sx = p.x + p.w / 2;
+    ctx.moveTo(sx - 8, y);
+    for (let i = 0; i < 4; i++) { ctx.lineTo(sx + 8, y - 3 - i * 4); ctx.lineTo(sx - 8, y - 5 - i * 4); }
+    ctx.stroke();
+    ctx.fillStyle = '#e53935'; roundRect(sx - 11, y - 22, 22, 6, 3); ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawEnemy(e) {
+  const y = e.y + Math.sin(e.t) * 6, cx = e.x + e.w / 2, cy = y + e.h / 2;
+  ctx.save();
+  // wings flapping
+  const f = Math.sin(e.t * 4) * 8;
+  ctx.fillStyle = '#d7b8ff';
+  ctx.beginPath(); ctx.ellipse(cx - 20, cy - 8 + f, 10, 5, -.5, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.ellipse(cx + 20, cy - 8 + f, 10, 5, .5, 0, 7); ctx.fill();
+  // body
+  ctx.fillStyle = '#8e44ad';
+  ctx.beginPath(); ctx.ellipse(cx, cy, 20, 16, 0, 0, 7); ctx.fill();
+  // spikes
+  ctx.fillStyle = '#6c2f87';
+  for (let i = -2; i <= 2; i++) { ctx.beginPath(); ctx.moveTo(cx + i * 7 - 4, cy - 13); ctx.lineTo(cx + i * 7, cy - 22); ctx.lineTo(cx + i * 7 + 4, cy - 13); ctx.fill(); }
+  // angry eyes
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(cx - 7, cy - 2, 5, 0, 7); ctx.arc(cx + 7, cy - 2, 5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#000';
+  ctx.beginPath(); ctx.arc(cx - 6, cy - 1, 2, 0, 7); ctx.arc(cx + 6, cy - 1, 2, 0, 7); ctx.fill();
+  ctx.strokeStyle = '#000'; ctx.lineWidth = 2; ctx.beginPath();
+  ctx.moveTo(cx - 12, cy - 9); ctx.lineTo(cx - 3, cy - 5); ctx.moveTo(cx + 12, cy - 9); ctx.lineTo(cx + 3, cy - 5); ctx.stroke();
+  ctx.restore();
+}
+
+function drawPlayer(x, y) {
+  const sq = player.squash > 0 ? 1 : 0;
+  const stretch = player.vy < -12 ? 1.2 : 1;
+  ctx.save(); ctx.translate(x, y); ctx.scale(player.face * (sq ? 1.15 : 1 / stretch * 1.0 + 0), (sq ? .85 : stretch));
+  // legs
+  ctx.strokeStyle = '#e8590c'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+  const k = player.vy < 0 ? 4 : 9;
+  ctx.beginPath(); ctx.moveTo(-8, 14); ctx.lineTo(-8, 14 + k); ctx.moveTo(8, 14); ctx.lineTo(8, 14 + k); ctx.stroke();
+  // body (blob)
+  ctx.fillStyle = '#ff922b';
+  ctx.beginPath(); ctx.ellipse(0, 0, 17, 18, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#ffc078'; ctx.beginPath(); ctx.ellipse(-4, 6, 9, 9, 0, 0, 7); ctx.fill();
+  // antenna
+  ctx.strokeStyle = '#e8590c'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, -17); ctx.quadraticCurveTo(-4, -26, 2, -28); ctx.stroke();
+  ctx.fillStyle = '#ffe066'; ctx.beginPath(); ctx.arc(2, -29, 3.5, 0, 7); ctx.fill();
+  // eyes
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(4, -4, 5.5, 0, 7); ctx.arc(14, -4, 4.5, 0, 7); ctx.fill();
+  ctx.fillStyle = '#222'; ctx.beginPath(); ctx.arc(6, -4, 2.5, 0, 7); ctx.arc(15, -4, 2, 0, 7); ctx.fill();
+  // mouth
+  ctx.strokeStyle = '#222'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(9, 4, 4, 0.1, Math.PI - .1); ctx.stroke();
+  ctx.restore();
+}
+
+// ---- Loop (fixed 60Hz step regardless of display refresh) ----
+let last = performance.now(), acc = 0;
+function loop(t) {
+  acc += Math.min(100, t - last); last = t;
+  while (acc >= 1000 / 60) { update(); acc -= 1000 / 60; }
+  draw();
+  requestAnimationFrame(loop);
+}
+reset();
+requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
